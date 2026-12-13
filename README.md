@@ -26,7 +26,7 @@ A powerful Python implementation of traceroute with additional network diagnosti
 
 1. Clone this repository or download the script:
    ```bash
-   git clone https://github.com/WizardBitter/pythonroute.git
+   git clone https://github.com/waarmachine/pythonroute.git
    cd python-route
 
 2. Run Script
