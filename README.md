@@ -6,6 +6,7 @@ reverse DNS, abuse contacts, latency statistics and packet loss.
 ## Features
 
 - 🚀 ICMP traceroute over IPv4 and IPv6
+- 🧱 TCP SYN mode (`--tcp`) for networks whose firewalls drop ping; also reports whether the target port is open or closed
 - 🌍 Geolocation and ASN per hop: online (ipinfo.io) or fully offline (MaxMind GeoLite2)
 - ⏱️ Round-trip time from packet timestamps (average, standard deviation)
 - 📊 Packet loss per hop, and detection of load-balanced paths (several routers on one hop)
@@ -64,6 +65,8 @@ sudo setcap cap_net_raw+ep "$(readlink -f .venv/bin/python3)"
 | `-t S` | Seconds to wait per probe, 0.1–10 (default 1) |
 | `-p N` | Probes per hop, 1–10 (default 3) |
 | `-4` / `-6` | Force IPv4 / IPv6 |
+| `-T`, `--tcp` | Probe with TCP SYN packets instead of ICMP ping |
+| `--port N` | Destination port for `--tcp`, 1–65535 (default 443) |
 | `--geo ipinfo\|maxmind\|none` | Geolocation source (default ipinfo) |
 | `--maxmind-dir DIR` | Folder with `GeoLite2-City.mmdb` and `GeoLite2-ASN.mmdb` (default `/usr/share/GeoIP`) |
 | `--no-dns` | Skip reverse DNS |
@@ -77,6 +80,10 @@ sudo setcap cap_net_raw+ep "$(readlink -f .venv/bin/python3)"
 # Quiet trace: nothing sent anywhere except the probes themselves
 sudo .venv/bin/python pythonroute.py --offline 1.1.1.1
 
+# Firewall drops ping? Trace with TCP SYN to the web port instead
+sudo .venv/bin/python pythonroute.py --tcp example.com
+sudo .venv/bin/python pythonroute.py --tcp --port 22 server.example.org
+
 # Save a trace as evidence
 sudo .venv/bin/python pythonroute.py --json example.com > trace-$(date +%F).json
 
@@ -85,3 +92,12 @@ sudo .venv/bin/python pythonroute.py --geo maxmind --maxmind-dir ~/geoip example
 ```
 
 Exit code is 0 when the destination is reached, 1 otherwise.
+
+### About TCP mode
+
+Each probe is the first packet of a normal TCP connection (a SYN), so it
+passes firewalls that only allow web or SSH traffic. The target counts as
+reached whether it answers SYN-ACK (port open) or RST (port closed). No
+connection is ever completed: when a SYN-ACK arrives, your kernel answers
+it with a RST. TCP SYN probes look like a port scan to intrusion
+detection systems, so only trace networks you're allowed to probe.

@@ -18,6 +18,7 @@ import argparse
 import ipaddress
 import json
 import os
+import random
 import socket
 import sys
 import unicodedata
@@ -30,7 +31,7 @@ HTTP_TIMEOUT = 5          # seconds per geolocation request
 DNS_TIMEOUT = 3           # seconds per reverse-DNS lookup
 MAX_FIELD_LEN = 120       # longest text we print from any network source
 
-LIMITS = {"max_hops": (1, 64), "probes": (1, 10), "timeout": (0.1, 10.0)}
+LIMITS = {"max_hops": (1, 64), "probes": (1, 10), "timeout": (0.1, 10.0), "port": (1, 65535)}
 
 
 # --------------------------------------------------------------------------
@@ -258,39 +259,71 @@ class GeoLookup:
 # --------------------------------------------------------------------------
 
 def classify(reply, ipv6):
-    """Return 'hop', 'dest' or 'unreachable' for an ICMP reply."""
+    """Return 'hop', 'dest', 'unreachable' or 'other' for a probe reply.
+
+    ICMP is checked first: a router's ICMP error quotes our probe, and Scapy
+    decodes that quote as TCPerror, not TCP, so it can't pass for a TCP answer."""
+    from scapy.layers.inet import ICMP, TCP
     if ipv6:
         from scapy.layers.inet6 import ICMPv6TimeExceeded, ICMPv6EchoReply, ICMPv6DestUnreach
-        if reply.haslayer(ICMPv6EchoReply):
-            return "dest"
         if reply.haslayer(ICMPv6TimeExceeded):
             return "hop"
         if reply.haslayer(ICMPv6DestUnreach):
             return "unreachable"
+        if reply.haslayer(ICMPv6EchoReply) or reply.haslayer(TCP):
+            return "dest"
         return "other"
-    from scapy.layers.inet import ICMP
-    if not reply.haslayer(ICMP):
-        return "other"
-    t = reply[ICMP].type
-    return {0: "dest", 11: "hop", 3: "unreachable"}.get(t, "other")
+    if reply.haslayer(ICMP):
+        return {0: "dest", 11: "hop", 3: "unreachable"}.get(reply[ICMP].type, "other")
+    if reply.haslayer(TCP):          # SYN-ACK or RST straight from the target
+        return "dest"
+    return "other"
 
 
-def trace(sock, dest_ip, ipv6, max_hops, timeout, probes, on_hop):
-    from scapy.layers.inet import IP, ICMP
+def tcp_port_state(reply):
+    """For a TCP answer from the target: 'open' (SYN-ACK) or 'closed' (RST)."""
+    from scapy.layers.inet import TCP
+    if not reply.haslayer(TCP):
+        return None
+    flags = reply[TCP].flags
+    if flags.S and flags.A:
+        return "open"
+    if flags.R:
+        return "closed"
+    return None
+
+
+def make_probe(dest_ip, ipv6, ttl, tcp_port, ident, seq):
+    """ICMP echo request, or a TCP SYN to tcp_port, with the given TTL.
+
+    TCP mode looks like the start of an ordinary connection, so it gets
+    through firewalls that drop ICMP. Each probe uses its own source port and
+    sequence number so replies match exactly one probe. When the target
+    answers SYN-ACK, the kernel (which has no matching connection) replies
+    with a RST, so no half-open connection is left behind."""
+    from scapy.layers.inet import IP, ICMP, TCP
     from scapy.layers.inet6 import IPv6, ICMPv6EchoRequest
+    ip = IPv6(dst=dest_ip, hlim=ttl) if ipv6 else IP(dst=dest_ip, ttl=ttl)
+    if tcp_port:
+        sport = 33000 + (ident + seq) % 28000       # stays inside 33000-60999
+        return ip / TCP(sport=sport, dport=tcp_port, flags="S",
+                        seq=random.getrandbits(32), window=64240)
+    return ip / (ICMPv6EchoRequest(id=ident, seq=seq) if ipv6 else ICMP(id=ident, seq=seq))
+
+
+def trace(sock, dest_ip, ipv6, max_hops, timeout, probes, on_hop, tcp_port=None):
+    from scapy.layers.inet import IP
+    from scapy.layers.inet6 import IPv6
 
     ident = os.getpid() & 0xFFFF
     seq = 0
     hops = []
     outcome = "max-hops"
     for ttl in range(1, max_hops + 1):
-        rtts, responders, kinds = [], [], set()
+        rtts, responders, kinds, port_state = [], [], set(), None
         for _ in range(probes):
             seq += 1
-            if ipv6:
-                pkt = IPv6(dst=dest_ip, hlim=ttl) / ICMPv6EchoRequest(id=ident, seq=seq)
-            else:
-                pkt = IP(dst=dest_ip, ttl=ttl) / ICMP(id=ident, seq=seq)
+            pkt = make_probe(dest_ip, ipv6, ttl, tcp_port, ident, seq)
             ans, _ = sock.sr(pkt, timeout=timeout, verbose=0)
             if not ans:
                 rtts.append(None)
@@ -301,8 +334,13 @@ def trace(sock, dest_ip, ipv6, max_hops, timeout, probes, on_hop):
             src = reply[IPv6].src if ipv6 else reply[IP].src
             if src not in responders:
                 responders.append(src)
-            kinds.add(classify(reply, ipv6))
+            kind = classify(reply, ipv6)
+            kinds.add(kind)
+            if kind == "dest" and tcp_port:
+                port_state = port_state or tcp_port_state(reply)
         hop = {"ttl": ttl, "responders": responders, "rtts_ms": rtts, "kinds": sorted(kinds)}
+        if tcp_port and "dest" in kinds:
+            hop["tcp_port"], hop["tcp_state"] = tcp_port, port_state
         hops.append(hop)
         on_hop(hop)
         if "dest" in kinds:
@@ -361,6 +399,9 @@ def print_hop(hop, details, stats):
         rtt += f"  {Fore.YELLOW}[{len(details)} routers answered: load-balanced path]{Style.RESET_ALL}"
     if "unreachable" in kinds:
         rtt += f"  {Fore.RED}[destination unreachable]{Style.RESET_ALL}"
+    if hop.get("tcp_state"):
+        color = Fore.GREEN if hop["tcp_state"] == "open" else Fore.YELLOW
+        rtt += f"  {color}[port {hop['tcp_port']} {hop['tcp_state']}]{Style.RESET_ALL}"
     print(f"{Fore.GREEN}       RTT: {rtt}{Style.RESET_ALL}\n")
 
 
@@ -376,6 +417,10 @@ def parse_args(argv=None):
                    help="seconds to wait per probe, 0.1-10 (default 1)")
     p.add_argument("-p", "--probes", type=bounded("probes", int), default=3,
                    help="probes per hop, 1-10 (default 3)")
+    p.add_argument("-T", "--tcp", action="store_true",
+                   help="TCP SYN probes instead of ICMP: gets through firewalls that drop ping")
+    p.add_argument("--port", type=bounded("port", int), default=443,
+                   help="destination port for --tcp, 1-65535 (default 443)")
     fam = p.add_mutually_exclusive_group()
     fam.add_argument("-4", dest="family", action="store_const", const=socket.AF_INET, help="IPv4 only")
     fam.add_argument("-6", dest="family", action="store_const", const=socket.AF_INET6, help="IPv6 only")
@@ -431,8 +476,9 @@ def main(argv=None):
 
     started = datetime.now(timezone.utc)
     if pretty:
+        method = f"TCP SYN to port {args.port}" if args.tcp else "ICMP echo"
         print(f"{Fore.CYAN}Traceroute to {clean(target)} ({dest_ip}), {args.max_hops} hops max, "
-              f"{args.probes} probes per hop{Style.RESET_ALL}\n")
+              f"{args.probes} probes per hop, {method}{Style.RESET_ALL}\n")
 
     results = []
 
@@ -450,7 +496,8 @@ def main(argv=None):
             print_hop(hop, details, stats)
 
     try:
-        _, outcome = trace(sock, dest_ip, ipv6, args.max_hops, args.timeout, args.probes, on_hop)
+        _, outcome = trace(sock, dest_ip, ipv6, args.max_hops, args.timeout, args.probes, on_hop,
+                           tcp_port=args.port if args.tcp else None)
     except KeyboardInterrupt:
         outcome = "cancelled"
     finally:
@@ -459,7 +506,9 @@ def main(argv=None):
     if args.json:
         json.dump({"target": target, "dest_ip": dest_ip, "started": started.isoformat(),
                    "finished": datetime.now(timezone.utc).isoformat(), "outcome": outcome,
-                   "settings": {"max_hops": args.max_hops, "timeout": args.timeout,
+                   "settings": {"method": "tcp" if args.tcp else "icmp",
+                                "port": args.port if args.tcp else None,
+                                "max_hops": args.max_hops, "timeout": args.timeout,
                                 "probes": args.probes, "geo": args.geo, "dns": not args.no_dns},
                    "hops": results}, sys.stdout, indent=2)
         print()
