@@ -1,218 +1,476 @@
 #!/usr/bin/env python3
-import pyfiglet
+"""Python Route - enhanced traceroute with per-hop enrichment.
+
+Security notes
+--------------
+* Raw sockets need root or CAP_NET_RAW. When started with sudo, the script
+  opens its raw socket first and then drops root (back to the user who ran
+  sudo) before it touches anything that comes from the network: DNS answers,
+  HTTP responses, JSON parsing.
+* Everything that comes from the network (reverse-DNS names, geolocation
+  fields) is treated as untrusted: control characters are stripped before
+  printing, so a hostile PTR record cannot inject terminal escape sequences.
+* Lookups leak what you are tracing to third parties. Use --no-dns and
+  --geo none (or --offline) to keep a trace quiet, or --geo maxmind with a
+  local GeoLite2 database to look up locations without sending hop IPs out.
+"""
 import argparse
-import socket
-import time
-import sys
-import os
-from scapy.all import IP, ICMP, sr1 # Import necessary Scapy components
-import requests
+import ipaddress
 import json
-from datetime import datetime
+import os
+import socket
+import sys
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from datetime import datetime, timezone
 from statistics import mean, stdev
 
-# Add color and symbols support
-try:
-    from colorama import init, Fore, Style
-    init(autoreset=True)
-except ImportError:
-    # Fallback: define dummy color codes if colorama is not installed
-    class Dummy:
-        RESET = RED = GREEN = YELLOW = BLUE = MAGENTA = CYAN = WHITE = ''
-    Fore = Style = Dummy()
+IPINFO_URL = "https://ipinfo.io/{ip}/json"
+HTTP_TIMEOUT = 5          # seconds per geolocation request
+DNS_TIMEOUT = 3           # seconds per reverse-DNS lookup
+MAX_FIELD_LEN = 120       # longest text we print from any network source
 
-# Symbols
-SYMBOL_SUCCESS = f"{Fore.GREEN}✔{Style.RESET_ALL}"
-SYMBOL_FAIL = f"{Fore.RED}✖{Style.RESET_ALL}"
-SYMBOL_WARN = f"{Fore.YELLOW}!{Style.RESET_ALL}"
-SYMBOL_ARROW = f"{Fore.CYAN}➜{Style.RESET_ALL}"
-SYMBOL_STAR = f"{Fore.MAGENTA}★{Style.RESET_ALL}"
-
-# Custom hop status symbols
-HOP_SYMBOL_OK = f"{Fore.GREEN}✈️ {Style.RESET_ALL}"    # Success
-HOP_SYMBOL_PARTIAL = f"{Fore.YELLOW}⚠️ {Style.RESET_ALL}" # Partial loss
-HOP_SYMBOL_TIMEOUT = f"{Fore.RED}🛑{Style.RESET_ALL}"     # Timeout
-HOP_SYMBOL_DEST = f"{Fore.MAGENTA}🏁{Style.RESET_ALL}"    # Destination reached
-
-ascii_banner = pyfiglet.figlet_format("Python Route")
-print(f"{Fore.CYAN}{ascii_banner}{Style.RESET_ALL}")
-
-print(f"{Fore.YELLOW}{SYMBOL_ARROW} Welcome to the Enhanced Python Route Tracer!{Style.RESET_ALL}")
-
-print(Fore.BLUE + "_" * 50 + Style.RESET_ALL)
-target = input(f"{Fore.GREEN}Enter the target address: {Style.RESET_ALL}")
-print(Fore.BLUE + "_" * 50 + Style.RESET_ALL)
-print(f"{Fore.CYAN}{SYMBOL_STAR} Scanning Target: {Fore.YELLOW}{target}{Style.RESET_ALL}")
-print(f"{Fore.CYAN}{SYMBOL_STAR} Scanning started at: {Fore.YELLOW}{datetime.now()}{Style.RESET_ALL}")
-print(Fore.BLUE + "_" * 50 + Style.RESET_ALL)
+LIMITS = {"max_hops": (1, 64), "probes": (1, 10), "timeout": (0.1, 10.0)}
 
 
-#Cache for IP info to avoid redundant API calls
-ip_info_cache = {}
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
 
-def get_ip_info(ip_address):
-    """Fetches Geolocation, ASN, Timezone, Abuse info for an IP using ipinfo.io"""
-    if ip_address in ip_info_cache:
-        return ip_info_cache[ip_address]
-    # Basic private IP check (expand if needed)
-    if is_private_ip(ip_address):
-        return {"hostname": "(Private IP)", "city": "", "region": "", "country": "", "org": "", "loc": "", "timezone": "", "abuse": ""}
+class _NoColor:
+    def __getattr__(self, _name):
+        return ""
 
+
+Fore = Style = _NoColor()
+
+
+def enable_color():
+    global Fore, Style
     try:
-        # Use a free token if you have one for higher limits, otherwise it's anonymous
-        # response = requests.get(f"https://ipinfo.io/{ip_address}/json?token=YOUR_TOKEN")
-        response = requests.get(f"https://ipinfo.io/{ip_address}/json")
-        response.raise_for_status() # Raise an exception for bad status codes
-        data = response.json()
-        # Extract abuse contact if available
-        abuse_contact = data.get('abuse', {}).get('email', '') if isinstance(data.get('abuse'), dict) else ''
-        info = {
-            "hostname": data.get('hostname', '(No hostname)'),
-            "city": data.get('city', ''),
-            "region": data.get('region', ''),
-            "country": data.get('country', ''),
-            "org": data.get('org', ''),
-            "loc": data.get('loc', ''), # Latitude,Longitude
-            "timezone": data.get('timezone', ''),
-            "abuse": abuse_contact
-        }
-        ip_info_cache[ip_address] = info
+        from colorama import Fore as F, Style as S, init
+        init(autoreset=True)
+        Fore, Style = F, S
+    except ImportError:
+        pass
+
+
+def clean(text, limit=MAX_FIELD_LEN):
+    """Make untrusted text safe to print: drop control/format characters
+    (including ESC, which starts terminal escape sequences) and cap length."""
+    if text is None:
+        return ""
+    text = str(text)
+    out = "".join(ch for ch in text if not unicodedata.category(ch).startswith("C"))
+    return out[:limit] + ("…" if len(out) > limit else "")
+
+
+def status(msg, color="CYAN", stream=sys.stderr):
+    print(f"{getattr(Fore, color)}{msg}{Style.RESET_ALL}", file=stream)
+
+
+# --------------------------------------------------------------------------
+# Validation
+# --------------------------------------------------------------------------
+
+def bounded(name, cast):
+    lo, hi = LIMITS[name]
+
+    def parse(value):
+        try:
+            v = cast(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a number: {value!r}")
+        if not lo <= v <= hi:
+            raise argparse.ArgumentTypeError(f"must be between {lo} and {hi}")
+        return v
+    return parse
+
+
+def is_public(ip):
+    """True only for globally routable addresses. Handles 172.16/12 correctly,
+    loopback, link-local, CGNAT (100.64/10), multicast, IPv6 and so on."""
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def resolve_target(target, family):
+    """Resolve the target to one IP of the requested family (0 = either)."""
+    try:
+        infos = socket.getaddrinfo(target, None, family, socket.SOCK_RAW)
+    except socket.gaierror as e:
+        raise SystemExit(f"Unable to resolve {clean(target)}: {e.strerror}")
+    if not infos:
+        raise SystemExit(f"Unable to resolve {clean(target)}")
+    # Prefer IPv4 when both exist and no family was forced (wider ICMP support).
+    infos.sort(key=lambda i: i[0] != socket.AF_INET)
+    return infos[0][4][0]
+
+
+# --------------------------------------------------------------------------
+# Privileges
+# --------------------------------------------------------------------------
+
+def open_raw_socket(ipv6):
+    """Open the one raw socket the trace needs. Must run while privileged.
+
+    Uses Scapy's L3RawSocket, not its default L3PacketSocket: the default one
+    resolves the next hop's MAC address itself before every send, which opens
+    new privileged sockets and so fails once root has been dropped (Scapy then
+    falls back to broadcast and every probe times out). L3RawSocket opens both
+    of its sockets up front and lets the kernel do routing and ARP."""
+    from scapy.supersocket import L3RawSocket, L3RawSocket6
+    try:
+        return L3RawSocket6() if ipv6 else L3RawSocket()
+    except PermissionError:
+        raise SystemExit(
+            "Raw sockets need privileges. Either run with sudo (root is dropped\n"
+            "right after the socket opens), or grant only the raw-socket\n"
+            "capability to a dedicated Python, e.g. in a venv:\n"
+            "  sudo setcap cap_net_raw+ep \"$(readlink -f .venv/bin/python3)\"")
+
+
+def drop_privileges():
+    """If running as root via sudo, switch back to the invoking user.
+    The raw socket opened earlier stays usable after this."""
+    if os.name != "posix" or os.geteuid() != 0:
+        return None
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if not uid or not gid or int(uid) == 0:
+        status("! Running as real root (not via sudo): cannot drop privileges. "
+               "Prefer sudo or setcap.", "YELLOW")
+        return None
+    os.setgroups([])
+    os.setgid(int(gid))
+    os.setuid(int(uid))
+    if os.getuid() == 0 or os.geteuid() == 0:          # paranoia: must be irreversible
+        raise SystemExit("Failed to drop root privileges; refusing to continue.")
+    os.environ["HOME"] = os.path.expanduser(f"~{os.environ.get('SUDO_USER', '')}")
+    return int(uid)
+
+
+# --------------------------------------------------------------------------
+# Enrichment (all of it untrusted)
+# --------------------------------------------------------------------------
+
+_dns_pool = ThreadPoolExecutor(max_workers=2)
+
+
+def reverse_dns(ip):
+    """Reverse DNS with a hard timeout (gethostbyaddr has none of its own)."""
+    fut = _dns_pool.submit(socket.gethostbyaddr, ip)
+    try:
+        return clean(fut.result(timeout=DNS_TIMEOUT)[0])
+    except (FutureTimeout, OSError):
+        return ""
+
+
+class GeoLookup:
+    """Geolocation / ASN lookups. Providers:
+    ipinfo  - HTTPS to ipinfo.io (sends every public hop IP to a third party)
+    maxmind - local GeoLite2 .mmdb files, nothing leaves the machine
+    none    - no lookups
+    """
+
+    def __init__(self, provider, maxmind_dir=None):
+        self.provider = provider
+        self.cache = {}
+        self.session = None
+        self.city_db = self.asn_db = None
+        if provider == "ipinfo":
+            import requests
+            self.requests = requests
+            self.session = requests.Session()
+            token = os.environ.get("IPINFO_TOKEN")      # never hard-code tokens
+            if token:
+                self.session.headers["Authorization"] = f"Bearer {token}"
+        elif provider == "maxmind":
+            try:
+                import geoip2.database
+            except ImportError:
+                raise SystemExit("--geo maxmind needs the 'geoip2' package (pip install geoip2).")
+            base = maxmind_dir or "/usr/share/GeoIP"
+            city = os.path.join(base, "GeoLite2-City.mmdb")
+            asn = os.path.join(base, "GeoLite2-ASN.mmdb")
+            if not os.path.exists(city):
+                raise SystemExit(f"GeoLite2 database not found: {city}")
+            self.city_db = geoip2.database.Reader(city)
+            self.asn_db = geoip2.database.Reader(asn) if os.path.exists(asn) else None
+
+    def lookup(self, ip):
+        empty = {"hostname": "", "city": "", "region": "", "country": "",
+                 "org": "", "timezone": "", "abuse": ""}
+        if self.provider == "none" or not is_public(ip):
+            return empty
+        if ip in self.cache:
+            return self.cache[ip]
+        info = dict(empty)
+        try:
+            if self.provider == "ipinfo":
+                info.update(self._ipinfo(ip))
+            else:
+                info.update(self._maxmind(ip))
+        except Exception as e:                      # enrichment must never kill the trace
+            status(f"! Lookup failed for {ip}: {clean(e)}", "YELLOW")
+        info = {k: clean(v) for k, v in info.items()}
+        self.cache[ip] = info
         return info
-    except requests.exceptions.RequestException as e:
-        print(f"\n{Fore.RED}{SYMBOL_WARN} API Error for {ip_address}: {e}{Style.RESET_ALL}", file=sys.stderr)
-        return {"hostname": "(API Error)", "city": "", "region": "", "country": "", "org": "", "loc": "", "timezone": "", "abuse": ""}
-    except json.JSONDecodeError:
-        print(f"\n{Fore.RED}{SYMBOL_WARN} API Error: Could not decode JSON response for {ip_address}{Style.RESET_ALL}", file=sys.stderr)
-        return {"hostname": "(API Error)", "city": "", "region": "", "country": "", "org": "", "loc": "", "timezone": "", "abuse": ""}
+
+    def _ipinfo(self, ip):
+        r = self.session.get(IPINFO_URL.format(ip=ip), timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict):
+            raise ValueError("unexpected response format")
+        abuse = data.get("abuse")
+        return {
+            "hostname": data.get("hostname", ""),
+            "city": data.get("city", ""),
+            "region": data.get("region", ""),
+            "country": data.get("country", ""),
+            "org": data.get("org", ""),
+            "timezone": data.get("timezone", ""),
+            "abuse": abuse.get("email", "") if isinstance(abuse, dict) else "",
+        }
+
+    def _maxmind(self, ip):
+        out = {}
+        try:
+            c = self.city_db.city(ip)
+            out.update(city=c.city.name or "", country=c.country.iso_code or "",
+                       region=c.subdivisions.most_specific.name or "",
+                       timezone=c.location.time_zone or "")
+        except Exception:
+            pass
+        if self.asn_db:
+            try:
+                a = self.asn_db.asn(ip)
+                out["org"] = f"AS{a.autonomous_system_number} {a.autonomous_system_organization or ''}".strip()
+            except Exception:
+                pass
+        return out
 
 
-def resolve_hostname(ip_address):
-    """Attempts to resolve hostname using system's resolver (reverse DNS)."""
-    if is_private_ip(ip_address):
-        return "(Private IP)"
-    try:
-        hostname, _, _ = socket.gethostbyaddr(ip_address)
-        return hostname
-    except (socket.herror, socket.gaierror):
-        # Fallback to ipinfo if system resolver fails or ipinfo has a hostname
-        info = get_ip_info(ip_address)
-        return info.get("hostname", ip_address) # Return ipinfo hostname or IP if unavailable
+# --------------------------------------------------------------------------
+# Tracing
+# --------------------------------------------------------------------------
+
+def classify(reply, ipv6):
+    """Return 'hop', 'dest' or 'unreachable' for an ICMP reply."""
+    if ipv6:
+        from scapy.layers.inet6 import ICMPv6TimeExceeded, ICMPv6EchoReply, ICMPv6DestUnreach
+        if reply.haslayer(ICMPv6EchoReply):
+            return "dest"
+        if reply.haslayer(ICMPv6TimeExceeded):
+            return "hop"
+        if reply.haslayer(ICMPv6DestUnreach):
+            return "unreachable"
+        return "other"
+    from scapy.layers.inet import ICMP
+    if not reply.haslayer(ICMP):
+        return "other"
+    t = reply[ICMP].type
+    return {0: "dest", 11: "hop", 3: "unreachable"}.get(t, "other")
 
 
-def is_private_ip(ip_address):
-    """Checks if an IP address is private."""
-    return (
-        ip_address.startswith("192.168.") or
-        ip_address.startswith("10.") or
-        ip_address.startswith("172.")
-    )
+def trace(sock, dest_ip, ipv6, max_hops, timeout, probes, on_hop):
+    from scapy.layers.inet import IP, ICMP
+    from scapy.layers.inet6 import IPv6, ICMPv6EchoRequest
+
+    ident = os.getpid() & 0xFFFF
+    seq = 0
+    hops = []
+    outcome = "max-hops"
+    for ttl in range(1, max_hops + 1):
+        rtts, responders, kinds = [], [], set()
+        for _ in range(probes):
+            seq += 1
+            if ipv6:
+                pkt = IPv6(dst=dest_ip, hlim=ttl) / ICMPv6EchoRequest(id=ident, seq=seq)
+            else:
+                pkt = IP(dst=dest_ip, ttl=ttl) / ICMP(id=ident, seq=seq)
+            ans, _ = sock.sr(pkt, timeout=timeout, verbose=0)
+            if not ans:
+                rtts.append(None)
+                continue
+            sent, reply = ans[0]
+            # Packet timestamps, so Python/Scapy overhead isn't counted as latency.
+            rtts.append((reply.time - sent.sent_time) * 1000)
+            src = reply[IPv6].src if ipv6 else reply[IP].src
+            if src not in responders:
+                responders.append(src)
+            kinds.add(classify(reply, ipv6))
+        hop = {"ttl": ttl, "responders": responders, "rtts_ms": rtts, "kinds": sorted(kinds)}
+        hops.append(hop)
+        on_hop(hop)
+        if "dest" in kinds:
+            outcome = "reached"
+            break
+        if "unreachable" in kinds and "hop" not in kinds:
+            outcome = "unreachable"
+            break
+    return hops, outcome
 
 
-def get_all_hop_info(ip_address):
-    """Fetches all enrichment info (geo, ASN, WHOIS) for a hop."""
-    info = get_ip_info(ip_address)
-    hostname = resolve_hostname(ip_address)
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def summarize(hop, probes):
+    got = [r for r in hop["rtts_ms"] if r is not None]
+    loss = 100 * (1 - len(got) / probes)
     return {
-        "ip": ip_address,
-        "hostname": hostname,
-        "geo": f"{info.get('city','')}, {info.get('region','')}, {info.get('country','')}",
-        "timezone": info.get('timezone',''),
-        "asn": info.get('org',''),
-        "abuse": info.get('abuse','')
+        "avg_ms": round(mean(got), 2) if got else None,
+        "stdev_ms": round(stdev(got), 2) if len(got) > 1 else None,
+        "loss_pct": round(loss),
     }
 
 
-def print_hop_info(ttl, hop_ip, hop_info, rtt_str, hop_status):
-    """Prints hop information in a consistent, vertical format, with status symbol."""
-    print(f"{hop_status}{Fore.CYAN}{ttl:<3} {hop_ip} ({hop_info['hostname']}){Style.RESET_ALL}")
-    print(f"{Fore.GREEN}    RTT: {rtt_str}{Style.RESET_ALL}")
-    geo_tz = f"{hop_info['geo']} | {hop_info['timezone']}".strip(' |')
-    if geo_tz and geo_tz != ', ,' and geo_tz != ', , ':
-        print(f"{Fore.MAGENTA}    Geo: {geo_tz}{Style.RESET_ALL}")
-    if hop_info['asn'] or hop_info['abuse']:
-        print(f"{Fore.YELLOW}    ASN: {hop_info['asn']} | Abuse: {hop_info['abuse']}{Style.RESET_ALL}")
-    print()
-
-
-def main(target, max_hops=30, timeout=1, probes_per_hop=3):
-    """Performs the enhanced traceroute."""
-    try:
-        dest_ip = socket.gethostbyname(target)
-    except socket.gaierror:
-        print(f"{Fore.RED}{SYMBOL_WARN} Unable to resolve {target}{Style.RESET_ALL}")
+def print_hop(hop, details, stats):
+    kinds = hop["kinds"]
+    if not hop["responders"]:
+        print(f"🛑{Fore.RED} {hop['ttl']:<3} * request timed out{Style.RESET_ALL}\n")
         return
-    print(f"{Fore.CYAN}Traceroute to {target} ({dest_ip}), {max_hops} hops max, {probes_per_hop} probes per hop{Style.RESET_ALL}")
-    reached_dest = False
-    for ttl in range(1, max_hops + 1):
-        rtts = []
-        hop_ip = None
-        received_probes = 0
-        for probe in range(probes_per_hop):
-            pkt = IP(dst=dest_ip, ttl=ttl) / ICMP()
-            start = time.time()
-            reply = sr1(pkt, verbose=0, timeout=timeout)
-            end = time.time()
-            if reply is not None:
-                hop_ip = reply.src
-                rtts.append((end - start) * 1000)
-                received_probes += 1
-                if reply.src == dest_ip:
-                    reached_dest = True
-            else:
-                rtts.append(None)
-        if hop_ip:
-            hop_info = get_all_hop_info(hop_ip)
-            valid_rtts = [r for r in rtts if r is not None]
-            # Choose symbol for this hop
-            if valid_rtts:
-                avg_rtt = mean(valid_rtts)
-                rtt_str = f"{avg_rtt:.2f} ms"
-                if len(valid_rtts) > 1:
-                    rtt_str += f" (±{stdev(valid_rtts):.2f})"
-                loss_perc = (1 - (received_probes / probes_per_hop)) * 100
-                if loss_perc > 0:
-                    rtt_str += f" [{loss_perc:.0f}% loss]"
-                    hop_status = HOP_SYMBOL_PARTIAL
-                else:
-                    hop_status = HOP_SYMBOL_OK
-            elif received_probes > 0:
-                loss_perc = (1 - (received_probes / probes_per_hop)) * 100
-                rtt_str = f"* [{loss_perc:.0f}% loss]"
-                hop_status = HOP_SYMBOL_PARTIAL
-            else:
-                rtt_str = "* [100% loss]"
-                hop_status = HOP_SYMBOL_TIMEOUT
-            # Destination reached symbol
-            if reached_dest:
-                hop_status = HOP_SYMBOL_DEST
-            print_hop_info(ttl, hop_ip, hop_info, rtt_str, hop_status)
-        else:
-            print(f"{HOP_SYMBOL_TIMEOUT}{Fore.RED}{SYMBOL_WARN}{ttl:<3} Request timed out.{Style.RESET_ALL}\n")
-        if reached_dest:
-            print(f"\n{Fore.GREEN}{SYMBOL_SUCCESS} Destination reached.{Style.RESET_ALL}")
-            break
-    if not reached_dest:
-        print(f"\n{Fore.RED}{SYMBOL_WARN} Traceroute incomplete. Max hops ({max_hops}) reached.{Style.RESET_ALL}")
+    if "dest" in kinds:
+        mark = "🏁"
+    elif "unreachable" in kinds:
+        mark = "⛔"
+    elif stats["loss_pct"]:
+        mark = "⚠️ "
+    else:
+        mark = "✈️ "
+    for i, d in enumerate(details):
+        prefix = f"{hop['ttl']:<3}" if i == 0 else "   "
+        name = f" ({d['hostname']})" if d["hostname"] else ""
+        print(f"{mark if i == 0 else '  '}{Fore.CYAN} {prefix} {d['ip']}{name}{Style.RESET_ALL}")
+        geo = ", ".join(x for x in (d["city"], d["region"], d["country"]) if x)
+        if d["timezone"]:
+            geo = f"{geo} | {d['timezone']}" if geo else d["timezone"]
+        if geo:
+            print(f"{Fore.MAGENTA}       Geo: {geo}{Style.RESET_ALL}")
+        if d["org"] or d["abuse"]:
+            print(f"{Fore.YELLOW}       ASN: {d['org'] or '-'} | Abuse: {d['abuse'] or '-'}{Style.RESET_ALL}")
+    rtt = "*" if stats["avg_ms"] is None else f"{stats['avg_ms']:.2f} ms"
+    if stats["stdev_ms"] is not None:
+        rtt += f" (±{stats['stdev_ms']:.2f})"
+    if stats["loss_pct"]:
+        rtt += f" [{stats['loss_pct']}% loss]"
+    if len(details) > 1:
+        rtt += f"  {Fore.YELLOW}[{len(details)} routers answered: load-balanced path]{Style.RESET_ALL}"
+    if "unreachable" in kinds:
+        rtt += f"  {Fore.RED}[destination unreachable]{Style.RESET_ALL}"
+    print(f"{Fore.GREEN}       RTT: {rtt}{Style.RESET_ALL}\n")
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Enhanced traceroute with geolocation, ASN and reverse-DNS per hop.",
+        epilog="Lookups reveal the hops you trace to ipinfo.io and DNS servers; "
+               "use --offline for a quiet trace. Set IPINFO_TOKEN for higher ipinfo limits.")
+    p.add_argument("target", nargs="?", help="host name or IP address to trace (prompted if omitted)")
+    p.add_argument("-m", "--max-hops", type=bounded("max_hops", int), default=30,
+                   help="maximum hops, 1-64 (default 30)")
+    p.add_argument("-t", "--timeout", type=bounded("timeout", float), default=1.0,
+                   help="seconds to wait per probe, 0.1-10 (default 1)")
+    p.add_argument("-p", "--probes", type=bounded("probes", int), default=3,
+                   help="probes per hop, 1-10 (default 3)")
+    fam = p.add_mutually_exclusive_group()
+    fam.add_argument("-4", dest="family", action="store_const", const=socket.AF_INET, help="IPv4 only")
+    fam.add_argument("-6", dest="family", action="store_const", const=socket.AF_INET6, help="IPv6 only")
+    p.add_argument("--geo", choices=("ipinfo", "maxmind", "none"), default="ipinfo",
+                   help="geolocation source (default ipinfo; maxmind = local GeoLite2, no data sent)")
+    p.add_argument("--maxmind-dir", help="folder with GeoLite2-City.mmdb / GeoLite2-ASN.mmdb")
+    p.add_argument("--no-dns", action="store_true", help="skip reverse-DNS lookups")
+    p.add_argument("--offline", action="store_true", help="no lookups at all (same as --geo none --no-dns)")
+    p.add_argument("--json", action="store_true", help="print results as JSON on stdout (no colors/banner)")
+    p.add_argument("--no-color", action="store_true", help="disable colored output")
+    p.add_argument("--no-banner", action="store_true", help="skip the ASCII banner")
+    args = p.parse_args(argv)
+    args.family = args.family or 0
+    if args.offline:
+        args.geo, args.no_dns = "none", True
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    pretty = not args.json
+    if pretty and not args.no_color and sys.stdout.isatty():
+        enable_color()
+
+    if pretty and not args.no_banner:
+        try:
+            import pyfiglet
+            print(f"{Fore.CYAN}{pyfiglet.figlet_format('Python Route')}{Style.RESET_ALL}")
+        except ImportError:
+            pass
+
+    target = args.target
+    if not target:
+        if not sys.stdin.isatty():
+            raise SystemExit("No target given.")
+        target = input("Enter the target address: ").strip()
+    if not target or len(target) > 253 or any(c.isspace() for c in target):
+        raise SystemExit("Invalid target.")
+
+    dest_ip = resolve_target(target, args.family)
+    ipv6 = ipaddress.ip_address(dest_ip).version == 6
+
+    # Privileged part: only the raw socket. Then drop root before any lookup.
+    sock = open_raw_socket(ipv6)
+    dropped = drop_privileges()
+    if dropped is not None:
+        status(f"✔ Raw socket open; dropped root privileges (now uid {dropped}).", "GREEN")
+
+    geo = GeoLookup(args.geo, args.maxmind_dir)
+    if args.geo == "ipinfo" and pretty:
+        status("! Geolocation via ipinfo.io: each public hop IP is sent to a third party "
+               "(--geo maxmind or --offline to avoid).", "YELLOW")
+
+    started = datetime.now(timezone.utc)
+    if pretty:
+        print(f"{Fore.CYAN}Traceroute to {clean(target)} ({dest_ip}), {args.max_hops} hops max, "
+              f"{args.probes} probes per hop{Style.RESET_ALL}\n")
+
+    results = []
+
+    def on_hop(hop):
+        details = []
+        for ip in hop["responders"]:
+            info = geo.lookup(ip)
+            host = "" if args.no_dns or not is_public(ip) else reverse_dns(ip)
+            details.append({"ip": ip, "hostname": host or info["hostname"],
+                            "public": is_public(ip), **{k: info[k] for k in
+                            ("city", "region", "country", "org", "timezone", "abuse")}})
+        stats = summarize(hop, args.probes)
+        results.append({**hop, **stats, "details": details})
+        if pretty:
+            print_hop(hop, details, stats)
+
+    try:
+        _, outcome = trace(sock, dest_ip, ipv6, args.max_hops, args.timeout, args.probes, on_hop)
+    except KeyboardInterrupt:
+        outcome = "cancelled"
+    finally:
+        sock.close()
+
+    if args.json:
+        json.dump({"target": target, "dest_ip": dest_ip, "started": started.isoformat(),
+                   "finished": datetime.now(timezone.utc).isoformat(), "outcome": outcome,
+                   "settings": {"max_hops": args.max_hops, "timeout": args.timeout,
+                                "probes": args.probes, "geo": args.geo, "dns": not args.no_dns},
+                   "hops": results}, sys.stdout, indent=2)
+        print()
+    else:
+        msg = {"reached": ("✔ Destination reached.", "GREEN"),
+               "unreachable": ("⛔ Destination unreachable (blocked or no route).", "RED"),
+               "cancelled": ("★ Trace cancelled.", "CYAN"),
+               "max-hops": (f"! Trace incomplete: max hops ({args.max_hops}) reached.", "RED")}[outcome]
+        print(f"{getattr(Fore, msg[1])}{msg[0]}{Style.RESET_ALL}")
+    return 0 if outcome == "reached" else 1
+
 
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="Enhanced Traceroute Tool")
-    parser.add_argument("-m", "--max-hops", type=int, default=30, help="Set the max number of hops (max TTL value).")
-    parser.add_argument("-t", "--timeout", type=float, default=1.0, help="Set the time (in seconds) to wait for a response to a probe.")
-    parser.add_argument("-p", "--probes", type=int, default=3, help="Number of probes to send per hop.")
-    args = parser.parse_args()
-
-    try:
-        # Basic check for root/admin privileges needed for raw sockets
-        if sys.platform != "win32" and os.geteuid() != 0:
-            print(f"{Fore.YELLOW}{SYMBOL_WARN} Warning: This script likely requires root privileges (use sudo) to send raw packets.{Style.RESET_ALL}", file=sys.stderr)
-        elif sys.platform == "win32":
-            print(f"{Fore.YELLOW}{SYMBOL_WARN} Warning: This script likely requires Administrator privileges on Windows.{Style.RESET_ALL}", file=sys.stderr)
-
-        main(target, args.max_hops, args.timeout, args.probes)
-        print(f"{Fore.CYAN}{SYMBOL_STAR} Scan completed at: {datetime.now()}{Style.RESET_ALL}")
-        print("_" * 50)
-    except KeyboardInterrupt:
-        print(f"{Fore.CYAN}{SYMBOL_STAR} Scan cancelled by user.{Style.RESET_ALL}")
-        print("_" * 50)
-        sys.exit()
+    sys.exit(main())
